@@ -127,3 +127,7 @@ if __name__ == "__main__":
     p = os.path.join(HERE, "01_photo_baseline_gagavatar.ipynb")
     json.dump(nb(PHOTO_BASELINE), open(p, "w", encoding="utf-8"), indent=1)
     print("wrote", p)
+    from nb_video_studio import VIDEO_STUDIO
+    p = os.path.join(HERE, "02_video_studio_shot.ipynb")
+    json.dump(nb(VIDEO_STUDIO), open(p, "w", encoding="utf-8"), indent=1)
+    print("wrote", p)
