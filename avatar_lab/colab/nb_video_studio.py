@@ -5,21 +5,16 @@ VIDEO_STUDIO = [
 # Avatar lab 02 — webcam clip → 9:16 studio shot (new background, better light, cleaner face)
 Runs on **Colab free T4**. Your video is uploaded into this session only.
 
-Pipeline: Robust Video Matting (ResNet-50, temporally stable cut-out) → Real-ESRGAN ×2 (sharpness) →
-GFPGAN v1.4 face restore blended at 60% (you, not a filter) → soft key light + crimson rim light + light wrap
+Pipeline: Robust Video Matting (ResNet-50, temporally stable cut-out) → Real-ESRGAN (sharpness, via spandrel) →
+GFPGAN v1.4 on the aligned face, blended at 60% (you, not a filter) → soft key light + crimson rim light + light wrap
 → Cohort Zero backdrop (or your own image) → grade → cleaned audio. Output: `studio_clip.mp4` + `before_after.jpg`.
 
 `Runtime → Change runtime type → T4 GPU`, then run the cells top to bottom (~5 min install, ~1–2 min per 5 s).
 """),
     ("code", """
 !nvidia-smi --query-gpu=name,memory.total --format=csv
-# 1) install (~5 min)
-!pip -q install realesrgan gfpgan basicsr facexlib
-# basicsr imports a module that newer torchvision removed: point it at the new location
-import glob
-for f in glob.glob("/usr/local/lib/python3*/dist-packages/basicsr/data/degradations.py"):
-    t = open(f).read().replace("torchvision.transforms.functional_tensor", "torchvision.transforms.functional")
-    open(f, "w").write(t)
+# 1) install (~2 min) — no basicsr (it no longer builds on Colab's Python): spandrel loads the models
+!pip -q install spandrel
 !mkdir -p /content/w
 !wget -q -nc https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/realesr-general-x4v3.pth -P /content/w
 !wget -q -nc https://github.com/TencentARC/GFPGAN/releases/download/v1.3.0/GFPGANv1.4.pth -P /content/w
@@ -45,14 +40,44 @@ if BACKGROUND == "upload":
     ("code", """
 # 3) process
 import cv2, numpy as np, torch, subprocess
-from realesrgan import RealESRGANer
-from basicsr.archs.srvgg_arch import SRVGGNetCompact
-from gfpgan import GFPGANer
+from spandrel import ModelLoader
 dev = "cuda"
 rvm = torch.hub.load("PeterL1n/RobustVideoMatting", "resnet50").eval().to(dev)
-sr_net = SRVGGNetCompact(num_in_ch=3, num_out_ch=3, num_feat=64, num_conv=32, upscale=4, act_type="prelu")
-upsampler = RealESRGANer(scale=4, model_path="/content/w/realesr-general-x4v3.pth", model=sr_net, tile=0, half=True, device=dev)
-restorer = GFPGANer(model_path="/content/w/GFPGANv1.4.pth", upscale=1, arch="clean", channel_multiplier=2, bg_upsampler=None, device=dev)
+sr = ModelLoader().load_from_file("/content/w/realesr-general-x4v3.pth").to(dev).eval()
+gfp = ModelLoader().load_from_file("/content/w/GFPGANv1.4.pth").to(dev).eval()
+print("upscaler:", sr.architecture.name, "x", sr.scale, "| face:", gfp.architecture.name)
+
+def upscale2(bgr8):
+    # Real-ESRGAN x4 then down to x2 (cleaner than a plain x2 resize)
+    t = torch.from_numpy(cv2.cvtColor(bgr8, cv2.COLOR_BGR2RGB)).to(dev).permute(2, 0, 1)[None].float() / 255
+    with torch.no_grad():
+        o = sr(t).clamp(0, 1)[0].permute(1, 2, 0).cpu().numpy()
+    h, w = bgr8.shape[:2]
+    return cv2.cvtColor(cv2.resize((o * 255).astype(np.uint8), (w * 2, h * 2), interpolation=cv2.INTER_AREA), cv2.COLOR_RGB2BGR)
+
+# GFPGAN on the face only: align the 5 landmarks to the 512 FFHQ template, restore, warp back, soft-blend
+FFHQ5 = np.array([[192.98, 239.95], [318.90, 240.19], [256.63, 314.02], [201.26, 371.41], [313.09, 371.15]], np.float32)
+_m = np.zeros((512, 512), np.float32); cv2.rectangle(_m, (40, 40), (472, 472), 1, -1); FACE_MASK = cv2.GaussianBlur(_m, (0, 0), 22)
+face_det = cv2.FaceDetectorYN.create("/content/w/yunet.onnx", "", (320, 320), 0.6, 0.3, 5000)
+def restore_face(bgr8, amount):
+    face_det.setInputSize((bgr8.shape[1], bgr8.shape[0]))
+    _, faces = face_det.detect(bgr8)
+    if faces is None or not len(faces): return bgr8
+    lm = faces[np.argmax(faces[:, -1])][4:14].reshape(5, 2).astype(np.float32)
+    M, _ = cv2.estimateAffinePartial2D(lm, FFHQ5, method=cv2.LMEDS)
+    if M is None: return bgr8
+    crop = cv2.warpAffine(bgr8, M, (512, 512), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
+    t = torch.from_numpy(cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)).to(dev).permute(2, 0, 1)[None].float() / 255
+    with torch.no_grad():
+        # GFPGAN works in [-1, 1]; randomize_noise=False -> the same face gives the same result (no flicker)
+        o = gfp.model(t * 2 - 1, return_rgb=False, randomize_noise=False)[0]
+    o = (o + 1) / 2
+    rest = cv2.cvtColor((o.clamp(0, 1)[0].permute(1, 2, 0).cpu().numpy() * 255).astype(np.uint8), cv2.COLOR_RGB2BGR)
+    inv = cv2.invertAffineTransform(M)
+    h, w = bgr8.shape[:2]
+    back = cv2.warpAffine(rest, inv, (w, h), flags=cv2.INTER_LINEAR).astype(np.float32)
+    msk = cv2.warpAffine(FACE_MASK, inv, (w, h))[..., None] * amount
+    return (bgr8.astype(np.float32) * (1 - msk) + back * msk).astype(np.uint8)
 yunet = cv2.FaceDetectorYN.create("/content/w/yunet.onnx", "", (1080, 1920), 0.6, 0.3, 5000)
 
 OW, OH = 1080, 1920
@@ -109,10 +134,8 @@ with torch.no_grad():
         cw = int(a.shape[0] * 9 / 16); x0 = int(np.clip(cx_s - cw / 2, 0, a.shape[1] - cw))
         fgc, ac, frc = fg[:, x0:x0 + cw], a[:, x0:x0 + cw], frame[:, x0:x0 + cw]
         # sharpen (Real-ESRGAN x2), restore the face (GFPGAN, blended), then to 1080x1920
-        up, _ = upsampler.enhance((np.clip(fgc, 0, 1) * 255).astype(np.uint8), outscale=2)
-        if FACE_RESTORE > 0:
-            _, _, rest = restorer.enhance(up, has_aligned=False, only_center_face=True, paste_back=True)
-            if rest is not None: up = cv2.addWeighted(rest, FACE_RESTORE, up, 1 - FACE_RESTORE, 0)
+        up = upscale2((np.clip(fgc, 0, 1) * 255).astype(np.uint8))
+        if FACE_RESTORE > 0: up = restore_face(up, FACE_RESTORE)
         lab = cv2.cvtColor(cv2.resize(up, (OW, OH), interpolation=cv2.INTER_LANCZOS4), cv2.COLOR_BGR2LAB)
         lab[..., 0] = cv2.createCLAHE(clipLimit=1.6, tileGridSize=(8, 8)).apply(lab[..., 0])
         fgU = cv2.cvtColor(lab, cv2.COLOR_LAB2BGR).astype(np.float32) / 255
